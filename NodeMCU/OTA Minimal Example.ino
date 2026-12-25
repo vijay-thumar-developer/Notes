@@ -3,14 +3,24 @@
 //
 // Update steps for the user:
 //   1. Change FW_VERSION.  2. Arduino IDE: Sketch > Export Compiled Binary.
-//   3. Open http://<board IP>/update , choose <name>.ino.bin , press "Update code".
+//   3. Open the update page, choose <name>.ino.bin , press "Update code".
+//
+// Where is the update page?
+//   * Home WiFi connected: http://<board IP>/   (the IP is printed on the Serial Monitor every 10 s)
+//   * No home WiFi after 15 s: the board starts its own hotspot HOTSPOT_SSID.
+//     Join it and open http://192.168.4.1/
+//   While nobody is on the hotspot, the home WiFi is tried again every 30 s.
 
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 
-#define WIFI_SSID   "YourWiFi"
-#define WIFI_PASS   "YourPassword"
+#define WIFI_SSID     "Hotspot name"
+#define WIFI_PASS     "Password"
+
+// Hotspot when the home WiFi is not available (password: at least 8 characters, change it)
+#define HOTSPOT_SSID  "nodemcu-update"
+#define HOTSPOT_PASS  "12345678"
 
 ESP8266WebServer webServer(80);
 
@@ -273,13 +283,70 @@ void otaLoop() {
 void otaPauseOtherWork() {}
 void otaResumeOtherWork() {}
 
+// ---- WiFi: home WiFi, or the board's own hotspot when it is not available ----
+bool hotspotOn = false, joining = true;
+unsigned long joinStartedAt = 0, lastTryAt = 0, lastInfoAt = 0;
+
+void startJoin() {
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  joining = true;
+  joinStartedAt = millis();
+  Serial.printf("[WiFi]: Connecting to %s\r\n", WIFI_SSID);
+}
+
+void startHotspot() {
+  WiFi.setAutoReconnect(false);                 // a radio hunting for the home WiFi disturbs the hotspot
+  WiFi.disconnect();
+  WiFi.mode(WIFI_AP_STA);
+  hotspotOn = WiFi.softAP(HOTSPOT_SSID, HOTSPOT_PASS);
+  lastTryAt = millis();
+  Serial.printf("[Hotspot]: %s. Join \"%s\" and open http://192.168.4.1/\r\n",
+                hotspotOn ? "On" : "Could not start", HOTSPOT_SSID);
+}
+
+void handleWifi() {
+  bool connected = WiFi.status() == WL_CONNECTED;
+
+  if (joining) {
+    if (connected) {
+      joining = false;
+      WiFi.setAutoReconnect(true);
+      Serial.printf("[WiFi]: Connected. Update page: http://%s/\r\n", WiFi.localIP().toString().c_str());
+      if (hotspotOn && !otaBusy()) {
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_STA);
+        hotspotOn = false;
+        Serial.printf("[Hotspot]: Off\r\n");
+      }
+    } else if (millis() - joinStartedAt >= 15000UL) {
+      joining = false;
+      Serial.printf("[WiFi]: %s not available\r\n", WIFI_SSID);
+      if (!hotspotOn) startHotspot();
+      else { WiFi.disconnect(); lastTryAt = millis(); }
+    }
+  } else if (!connected && !hotspotOn) {
+    joinStartedAt = millis();                   // home WiFi lost: wait for it, then the hotspot
+    joining = true;
+  } else if (hotspotOn && !otaBusy() && WiFi.softAPgetStationNum() == 0 &&
+             millis() - lastTryAt >= 30000UL) {
+    startJoin();                                // nobody on the hotspot: try the home WiFi again
+  }
+
+  if (millis() - lastInfoAt >= 10000UL) {       // so the address can always be found
+    lastInfoAt = millis();
+    if (connected) Serial.printf("[Info]: Update page http://%s/  (version %s)\r\n", WiFi.localIP().toString().c_str(), FW_VERSION);
+    if (hotspotOn) Serial.printf("[Info]: Hotspot \"%s\" on, update page http://192.168.4.1/\r\n", HOTSPOT_SSID);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
+  Serial.printf("\r\n\r\n");
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  webServer.on("/", HTTP_GET, []() {
-    webServer.send(200, "text/html", "<p><a href=\"/update\">Code update</a></p>");
-  });
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  startJoin();
+  webServer.on("/", HTTP_GET, otaHandlePage);   // this board has no other page: open the update page
   otaSetup(nullptr);
   webServer.begin();
 }
@@ -287,6 +354,7 @@ void setup() {
 void loop() {
   webServer.handleClient();
   otaLoop();
+  if (!otaBusy()) handleWifi();                 // no WiFi changes while an update comes in
   // if (!otaBusy()) { ...the board's own heavy work: cloud, HTTPS, sensors that block... }
   delay(1);
 }
